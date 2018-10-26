@@ -20,6 +20,7 @@ In this wiki, I'll explain how to write such easy and complicated operators.
 - [Writing intermediate operators](#writing-intermediate-operators)
   - [Mapping async sequences](#mapping-async-sequences)
   - [Filtering async sequences](#filtering-async-sequences)
+  - [Stopping a sequence in time](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#stopping-a-sequence-in-time)
 
 # `IAsyncEnumerable` primer
 
@@ -953,7 +954,7 @@ public async ValueTask<bool> MoveNextAsync()
 }
 ```
 
-## Stopping a sequence by time
+## Stopping a sequence in time
 
 So far, the intermediate operators had to deal with one `IAsyncEnumerable` source and no other external factors. The more interesting operators though involve more than one such source and/or time.
 
@@ -1022,16 +1023,20 @@ internal void SourceReady(Task<bool> t)
 {
     if (t.IsFaulted)
     {
-        GetOrCreate(ref ready).TrySetException(t.Exception);
+        GetOrCreate(ref valueReady).TrySetException(t.Exception);
     }
     else
     {
-        GetOrCreate(ref ready).TrySetResult(t.Result);
+        GetOrCreate(ref valueReady).TrySetResult(t.Result);
     }
 }
 ```
 
-This will produce one item and then stop because we have to keep calling `source.MoveNextAsync`. Unfortunately, there is a small complication. `MoveNextAsync` may complete synchronously thus the continuation may run on the current thread. Calling `source.MoveNextAsync` again would enter into a recursion and eventually fill in the stack.
+This will produce one item and then stop because we have to keep calling `source.MoveNextAsync`. 
+
+### Reentrance problem
+
+Unfortunately, there is a small complication. `MoveNextAsync` may complete synchronously thus the continuation may run on the current thread. Calling `source.MoveNextAsync` again would enter into a recursion and eventually fill in the stack.
 
 To solve this problem, we have to introduce a so-called trampoline; a non-blocking construct that makes sure the recursion doesn't happen but the fact that `source.MoveNextAsync` has to be called again is remembered.
 
@@ -1082,4 +1087,171 @@ public async ValueTask<bool> MoveNextAsync()
 }
 ```
 
-Invoking `GetNext` will start fetching the next value from the source while the consumer is busy with the current one. Clearing `valueReady`, so far, is safe as the next ready signal can only come after `GetNext` and its `MoveNextAsync()` call completes.
+Invoking `GetNext` will start fetching the next value from the source while the consumer is busy with the current one. Clearing `valueReady`, is safe as the next ready signal can only come after `GetNext` and its `MoveNextAsync()` call completes.
+
+### Adding a time limit
+
+The current setup will deliver all items now, but we still have to stop it after some time delay. Let's add a `Task.Delay` into the mix. Remember, we can't await it either as it would block out the other activities.
+
+```cs
+public IAsyncEnumerator<T> GetAsyncEnumerator() 
+{
+    var enumerator = new TakeEnumerator(source.GetAsyncEnumerator());
+    enumerator.StartTime();
+    enumerator.GetNext();
+    return enumerator; 
+}
+
+// ...
+
+readonly TimeSpan time;
+
+internal void StartTime() 
+{
+    Task.Delay(time)
+    .ContinueWith(t => OnTime());
+}
+
+void OnTime()
+{
+    GetOrCreate(ref valueReady).TrySetResult(false);
+}
+```
+
+We call `StartTime` before `GetNext` in `GetAsyncEnumerator` so that the delay has chance to start in case `MoveNextAsync` and thus `SourceReady` end up running synchronously.
+
+This setup has two problems though: 
+
+- The delay should be stopped if the source async sequence ends on its own or gets stopped via `DisposeAsync`.
+- The stop signal may get lost as now two threads may race for the right `TrySetResult` call, the source trying to set it to true and the delay to set it false. In consequence, the stop indication of the delay can get lost.
+
+### Cancelling the delay
+
+Let's address the first problem by introducing a `CancellationTokenSource` which will provide the token for the cancellation as well as means to trigger the canellation from `DisposeAsync`.
+
+```cs
+readonly CancellationTokenSource stop;
+
+internal void StartTime() 
+{
+    Task.Delay(time, stop.Token)
+    .ContinueWith(t => OnTime(), stop.Token);
+}
+
+public ValueTask DisposeAsync()
+{
+    stop.Cancel();
+    return source.DisposeAsync();
+}
+```
+
+Unfortunately, this replaces one problem with another. The call to `DisposeAsync` may be the result of the delay firing and the consumer of the `TakeEnumerator` ending the sequence while a `GetNext` and thus the `source.MoveNextAsync()` is in progress. Since this is not allowed by the API specification, we have to add some mechanism to prevent such overlapping calls.
+
+Here comes trampolining again, but we need a separate one from `wip` that tracks `GetNext` invocations: we don't want to run `GetNext`, on the contrary, we want to stop it and also make sure `source.DisposeAsync` gets called once and after a running `source.MoveNextAsync()` completes. Therefore, we introduce the `disposeWip` and atomic changes to it will indicate if `MoveNextAsync` can progress or that `source.DisposeAsync` should be called.
+
+```cs
+int disposeWip;
+
+public async ValueTask DisposeAsync()
+{
+    stop.Cancel();
+    if (Interlocked.Increment(ref disposeWip) == 1)
+    {
+        return source.DisposeAsync();
+    }
+    return new ValueTask();
+}
+
+public void GetNext()
+{
+    if (Interlocked.Increment(ref wip) == 1)
+    {
+        do
+        {
+            if (Interlocked.Increment(ref disposeWip) == 1)
+            {
+                 source.MoveNextAsync()
+                    .AsTask()
+                    .ContinueWith(t => SourceReady(t));
+            }
+            else
+            {
+                break;
+            }
+        }
+        where (Interlocked.Decrement(ref wip) != 0);
+    }
+}
+
+internal void SourceReady(Task<bool> t)
+{
+    if (Interlocked.Decrement(ref disposeWip) != 0)
+    {
+        source.DisposeAsync();
+    } 
+    else
+    if (t.IsFaulted)
+    {
+        GetOrCreate(ref valueReady).TrySetException(t.Exception);
+    }
+    else
+    {
+        GetOrCreate(ref valueReady).TrySetResult(t.Result);
+    }
+}
+```
+
+In `DisposeAsync`, the atomic state transition from zero to one indicates the source can be safely disposed. If `disposeWip` is set to one by `GetNext`, it prevents `DisposeAsync` from disposing as the transition would be from one to two. As a consequence, the `disposeWip` should be decremented once `MoveNextAsync` completes, thus `SourceReady` performs a decrement. If this decrement, however, doesn't reach zero, it means `DisposeAsync` was attempted during the execution of `MoveNextAsync` and now the source can be safely disposed.
+
+### Awaiting disposition
+
+We can't be happy yet because the API specification of `DisposeAsync` requires it to complete only when the upstream has also completed disposing. In the latest setup, if the `DisposeAsync` does not itself call `source.DisposeAsync`, it has to work for `SourceReady`'s call to `source.DisposeAsync` to complete in order to complete itself.
+
+Therefore, we have to introduce yet another ready signal: `disposeTask` as `TaskCompletionSource` and have it complete when `source.DisposeAsync()` completes via `ContinueWith` again. This case may not trigger after all, thus we can use `GetOrCreate` with `disposeTask` to create it on demand.
+
+```cs
+TaskCompletionSource<bool> disposeTask;
+
+public ValueTask DisposeAsync()
+{
+    if (Interlocked.Increment(ref disposeWip) == 1)
+    {
+        return source.DisposeAsync();
+    }
+    return new ValueTask(GetOrCreate(ref disposeTask).Task);
+}
+
+internal void SourceReady(Task<bool> t)
+{
+    if (Interlocked.Decrement(ref disposeWip) != 0)
+    {
+        source.DisposeAsync()
+            .AsTask()
+            .ContinueWith(x => DisposeReady(x));
+    } 
+    else
+    if (t.IsFaulted)
+    {
+        GetOrCreate(ref valueReady).TrySetException(t.Exception);
+    }
+    else
+    {
+        GetOrCreate(ref valueReady).TrySetResult(t.Result);
+    }
+}
+
+void DisposeReady(Task t)
+{
+    if (t.IsFaulted)
+    {
+        GetOrCreate(ref disposeTask).TrySetException(t.Exception);
+    }
+    else
+    {
+        GetOrCreate(ref disposeTask).TrySetException(true); // or false, doesn't matter
+    }
+}
+```
+
+### Not losing the delay signal
+
