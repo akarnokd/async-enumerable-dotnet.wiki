@@ -1255,3 +1255,32 @@ void DisposeReady(Task t)
 
 ### Not losing the delay signal
 
+To resolve the last issue with this operator, we have to remember the delay signal separately as well by introducing a volatile boolean field that can be checked before and/or after the await in `MoveNextAsync`:
+
+```cs
+volatile boolean timerSignalled;
+
+void OnTime()
+{
+    timerSignalled = true;
+    GetOrCreate(ref valueReady).TrySetResult(false);
+}
+
+public async ValueTask<bool> MoveNextAsync()
+{
+
+    if (!timerSignalled 
+           && await CreateOrGet(ref valueReady).Task 
+           && !timerSignalled)
+    {
+        Interlocked.Exchange(ref valueReady, null);
+        Current = source.Current;
+        GetNext();
+        return false;
+    }
+    return true;
+}
+```
+
+The check of `!timerSingalled` after `await` will act as a guard if `OnTime` lost the `TrySetResult` race after all. Note that setting `valueReady` to null with atomics will make sure `OnTime` sees `valueReady` up-to-date as well.
+
