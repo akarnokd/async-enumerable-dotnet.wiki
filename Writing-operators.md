@@ -16,6 +16,7 @@ In this wiki, I'll explain how to write such easy and complicated operators.
 - [Push-pull adaptation](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#push-pull-adaptation)
   - [Async resumption](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#async-resumption)
   - [Imperative async generator](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#imperative-async-generator)
+  - [Unbounded-in async source](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#unbounded-in-async-source)
 
 # `IAsyncEnumerable` primer
 
@@ -692,7 +693,7 @@ sealed class ObserverEmitter : IAsyncEnumerator<T>, IObserver<T>, IDisposable
 }
 ```
 
-The `IObserver` protocol requires the consumer calls `Dispose()` if the consumption has ended. Unfortunately, we don't know when `IObservable.Subscribe()` will return such `IDisposable` for us, therefore, we will need to do a so-called deferred cancellation mechanism as well.
+The `IObserver` protocol requires the consumer calls `Dispose()` if the consumption has ended.
 
 ```cs
 readonly IObservable<T> source;
@@ -700,35 +701,19 @@ readonly IObservable<T> source;
 public IAsyncEnumerator<T> GetAsyncEnumerator()
 {
     var enumerator = new ObserverEmitter();
-    var disposable = source.Subscribe(enumerator);
-    enumerator.SetDisposable(disposable);
+    enumerator.upstream = source.Subscribe(enumerator);
     return enumerator;
 }
 
-sealed class ObserverEmitter : IAsyncEnumerator<T>, IObserver<T>, IDisposable
+sealed class ObserverEmitter : IAsyncEnumerator<T>, IObserver<T>
 {
-    IDisposable upstream;
+    internal IDisposable upstream;
 
-    public void Dispose() {
-        var old = Interlocked.Exchange(ref upstream, this);
-        if (old != this)
-        {
-            old?.Dispose();
-        }
-    }
-
-    public void SetDisposable(IDisposable d)
-    {
-        if (Interlocked.CompareExchange(ref upstream, d, null) != null)
-        {
-            d.Dispose();
-        }
-    }
     // TODO implement rest
 }
 ```
 
-In sort, we atomically try to set a disposable and atomically swap in `this` as the non-null disposed indicator.
+Since `Subscribe()` is synchronous, we can have the `upstream` field set before the consumer of the `IAsyncEnumerator` has chance to call `DisposeAsync`.
 
 Now the `IObserver` will receive signals without slowing down so we have to keep collecting those items and the terminal events. Since there can be only one exception or one normal completion, we don't have to make an union of value-exception-complete to queue up the signals; any exception or completion signal can have its `Exception error` and `bool done` fields:
 
@@ -754,3 +739,77 @@ Note that we plan to read `done` in `MoveNextAsync` in an ordered fashion for th
 The ordering is important here because if we check queue first, then done, there is a small window where in between the two, more items could arrive and done set to true. The consumer side then would conclude the sequence has finished yet the queue still holds those last items.
 
 We will need a way to notify the consumer side in `MoveNextAsync`, but unfortunately, the previous `consumed` - `valueReady` pair no longer works because there is no way to await the `consumed` signal without blocking the `IObserver` methods (they are not defined as `async` after all).
+
+Interestingly, all we need is `valueReady` and a loop in `MoveNextAsync` that tries to extract the signals or goes to await on `valueReady`.
+
+```cs
+TaskCompletionSource<bool> valueReady;
+
+public void OnNext(T item)
+{ 
+    queue.Enqueue(item);
+    GetOrCreate(ref valueReady).TrySetResult(true);
+}
+
+public void OnError(Exception ex)
+{ 
+    error = ex;
+    done = true;
+    GetOrCreate(ref valueReady).TrySetResult(true);
+}
+
+public void OnCompleted()
+{
+    done = true;
+    GetOrCreate(ref valueReady).TrySetResult(true);
+}
+```
+
+The `MoveNextAsync` can be implemented in two ways: expecting to wait or expecting to work with signals. It affects where we await `valueReady`. Perhaps the more performant one is the latter where we avoid await if there is actually items ready and return immediately:
+
+```cs
+public T Current { get; private set; }
+
+public async ValueTask<bool> MoveNextAsync()
+{
+    for (;;)
+    {
+        var isDone = done;
+        var hasValue = queue.TryDequeue(out var value);
+
+        if (isDone && !hasValue)
+        {
+            if (error != null) throw error;
+            return false;
+        }
+        else if (hasValue)
+        {
+            Current = value;
+            return true;
+        }
+       
+        await GetOrCreate(ref valueReady).Task;
+        Interlocked.Exchange(ref valueReady, null);
+    }
+}
+```
+
+In `MoveNextAsync`, we check the done flag and if the queue is empty. This makes sure items will be processed before completing or throwing the error from the `IObservable`. If both are true and `error` is not null, we throw it, which will crash the consumer's `await MoveNextAsync()` call, yielding the exception. Otherwise, there was no error and we return false to indicate the async sequence has ended.
+
+If there was a value, we set `Current` and return true, indicating the value can now be consumed via `IAsyncEnumerator.Current`.
+
+If the `IObservable` is neither done nor has available items, we have to wait for the `valueReady` signal. Similar to the "Ping-pong" case, once awaited, we have to clear `valueReady` but this time nulling out has to be atomic so that the `GetOrCreate` can properly see the reference change to `null`.
+
+*(Remark: The current library implementation uses a work-in-progress long field in addition to the `valueReady` field. It does work and avoids recreating the `valueReady` task too frequently and also avoids awaiting when it is known to have more things to do. In principle, this extended scheme may not be necessary after all.)*
+
+Lastly, we have to wire the dispose mechanism in:
+
+```cs
+public ValueTask DisposeAsync()
+{
+    upstream.Dispose();
+    return new ValueTask();
+}
+```
+
+Disposing an `IObservable` is synchronous and also fire-and-forget, thus there is nothing we could actually wait for in `DisposeAsync`, hence the immediate completion.
