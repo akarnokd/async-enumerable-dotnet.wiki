@@ -15,6 +15,7 @@ In this wiki, I'll explain how to write such easy and complicated operators.
   - [Asynchronous generator](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#asynchronous-generator)
 - [Push-pull adaptation](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#push-pull-adaptation)
   - [Async resumption](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#async-resumption)
+  - [Imperative async generator](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#imperative-async-generator)
 
 # `IAsyncEnumerable` primer
 
@@ -443,10 +444,10 @@ Instead, we have two options: an abstract `IAsyncEnumerator` with the `Send` mec
 public static IAsyncEnumerator<T> Generate<T>(Func<IAsyncEmitter<T>, Task> generator);
 
 Generate(async emitter => {
-   await emitter.Send(1);
-   await emitter.Send(3);
-   await emitter.Send(6);
-   // task ends
+    await emitter.Send(1);
+    await emitter.Send(3);
+    await emitter.Send(6);
+    // task ends
 });
 ```
 
@@ -460,6 +461,8 @@ public interface IAsyncEmitter<in T>
 ```
 
 This ensures that the `generator` function will be invoked for each `GetAsyncEnumerator` and thus each of them will have their personal generator logic running. In this setup, the producer side is the `Send` method and the consumer side is the `MoveNextAsync` method.
+
+### Basic implementation
 
 ```cs
 sealed class GenerateEnumerator : IAsyncEnumerator<T>, IAsyncEmitter<T>
@@ -519,6 +522,8 @@ public IAsyncEnumerator<T> GetAsyncEnumerator()
 }
 ```
 
+### Detecting completion
+
 When run, this async source works but then never completes, even though the user-provided task ended. We need to detect when the task ends and then signal the `MoveNextAsync` there won't be further items.
 
 Unfortunately, we can't use `await generator(enumerator)` to wait for the user-provided task to end because it would prevent us from returning the enumerator, thus the consumer would never get a hold of it, call `MoveNextAsync` and the whole setup livelocks. Besides, `GetAsyncEnumerator` is a non-async method thus `await` is not allowed.
@@ -557,16 +562,118 @@ internal async void Stop(Task t)
 
     if (t.IsFaulted)
     {
-        GetOrCreate(ref ready).TrySetException(t.Exception);
+        GetOrCreate(ref valueReady).TrySetException(t.Exception);
     }
     else
     {
-        GetOrCreate(ref ready).TrySetResult(false);
+        GetOrCreate(ref valueReady).TrySetResult(false);
     }
 }
 ```
 
 The code in `Stop` will signal via `consumed`: `false` for normal completion and `TrySetException` when the user-provided task crashed. We still have to wait for `consumed` so that the last sent value is properly consumed before signaling the terminal state. 
+
+### Detecting cancellation
+
+Now we can detect when the task ends, but what about the case when the consumer of the `IAsyncEnumerable` wants to stop after some items and calls `DisposeAsync`. Unfortunately, the user-provided task has currently no way of knowing it should stop. We have to communicate this intent to it, for example, by providing a flag on the `IAsyncEmitter`:
+
+```cs
+interface IAsyncEmitter<in T>
+{
+    ValueTask Send(T item);
+    
+    bool IsCancellationRequested { get; }
+}
+```
+
+A nice task would then check this flag:
+
+```cs
+Generate(async emitter =>
+{
+    if (emitter.IsCancellationRequested) return;
+
+    emitter.Send(1);
+
+    if (emitter.IsCancellationRequested) return;
+
+    emitter.Send(3);
+
+    // etc.
+});
+```
+
+Unfortunately, this is not enough. Since the consumer and the user-provided task may run concurrently, what if the task misses the check and gets stuck in `Send` because the other side will never ever set `consumed` again?
+
+To solve this issue, we have to introduce checks in `Send` as well as make sure `DisposeAsync` sets `consumed` to unblock as `Send` which then quits too.
+
+```cs
+sealed class GenerateEnumerator: IAsyncEnumerator<T>, IAsyncEmitter<T>
+{
+
+    volatile bool cancelled;
+
+    public bool IsCancellationRequested => cancelled; // volatile property...
+
+    public ValueTask DisposeAsync()
+    {
+        cancelled = true;
+        GetOrCreate(ref consumed).TrySetResult(true);
+        return new ValueTask();
+    }
+
+    public async ValueTask Send(T item)
+    {
+        if (cancelled) return;
+
+        await GetOrCreate(ref consumed).Task;
+        consumed = null;
+
+        if (cancelled) return;
+
+        value = item;
+
+        GetOrCreate(ref valueReady).TrySetResult(true);
+    }
+}
+```
+
+*(Remark: since the `DisposeAsync` has to be called after `MoveNextAsync` has completed, there is no risk of setting the `consumed` again get lost as we don't wait for `valueReady` this time.)*
+
+### Waiting for `DisposeAsync`
+
+So far we have covered sending an item asynchronously, signaling a termination and recognizing cancellations. However, we have omitted one part of the requirements of the `IAsyncEnumerator` API: `DisposeAsync` should wait until all resources are released. In our case, we don't know if the user-provided task has resources, or if it actually responds to `IsCancellationRequested` thus we'd have to wait for its task to end before letting `DisposeAsync`continue.
+
+To resolve this requirement, we can introduce a plain `TaskCompletionSource` to let the `IAsyncEnumerator.DisposeAsync` wait for the termination as well. Unfortunately, we can't reuse `valueReady` because an in-progress `Send` may trigger it before the task ends. We have to signal the termination ourselves in `Stop`:
+
+```cs
+TaskCompletionSource<bool> taskDone;
+
+internal async void Stop(Task t)
+{
+    await GetOrCreate(ref consumed).Task;
+    consumed = null;
+
+    if (t.IsFaulted)
+    {
+        GetOrCreate(ref valueReady).TrySetException(t.Exception);
+    }
+    else
+    {
+        GetOrCreate(ref valueReady).TrySetResult(false);
+    }
+    GetOrCreate(ref taskDone).TrySetResult(true);
+}
+
+public ValueTask DisposeAsync()
+{
+    cancelled = true;
+    GetOrCreate(ref consumed).TrySetResult(true);
+    return new ValueTask(GetOrCreate(ref taskDone).Task);
+}
+```
+
+Now our generator is feature complete.
 
 ## Bridge to IObservable
 
