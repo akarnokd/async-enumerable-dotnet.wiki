@@ -1284,3 +1284,152 @@ public async ValueTask<bool> MoveNextAsync()
 
 The check of `!timerSingalled` after `await` will act as a guard if `OnTime` lost the `TrySetResult` race after all. Note that setting `valueReady` to null with atomics will make sure `OnTime` sees `valueReady` up-to-date as well.
 
+## Disposing multiple sources
+
+One would think the dispose trampolining and `Dispose` resumption is complicated enough, but there is a follow-up situation where multiple source `IAsyncEnumerator`s have to be disposed. For one, each source has to be protected by its own dedicated `disposeWip` counter. Then the main `DisposeAsync` has to be prepared for waiting for all the other `IAsyncEnumerator.DisposeAsync()` to complete before completing itself.
+
+Here, we can't use a shared `disposeTask` directly, but we must protect it until all sources have completed by using a thread-safe counting method (after all, `DisposeAsync`s may run concurrently with each other).
+
+Let's assume we have two source async enumerators. They have their own `disposeWip1` and `disposeWip2` respectively, but they can share a single `DisposeReady`:
+
+```cs
+int disposeWip1;
+
+int disposeWip2;
+
+int disposeWipBoth;
+
+TaskCompletionSource<bool> disposeTask;
+
+void DisposeReady(Task t)
+{
+    if (Interlocked.Increment(ref disposeWipBoth) == 2)
+    {
+         GetOrCreate(ref disposeTask).TrySetResult(true);
+    }
+}
+```
+
+If the number of sources is known, `Interlocked.Increment` works well. In contrast, if the number of sources changes over time (i.e., when `FlatMap`-ing a variable number of sources), one would use `Interlocked.Decrement` and check against zero:
+
+```cs
+int disposeWipBoth = 1;
+
+CopyOnWriteArrayList<IAsyncEnumerator<T>> sources;
+
+void AddSource(IAsyncEnumerator<T> source)
+{
+    Interlocked.Increment(ref disposeWipAll);
+    sources.Add(source);
+}
+
+void RemoveSource(IAsyncEnumerator<T> source)
+{
+    sources.Remove(source);
+    source.DisposeAsync()
+       .AsTask()
+       .ContinueWith(t => DisposeReady(t));
+}
+
+void MainDone()
+{
+    if (Interlocked.Decrement(ref disposeWipAll) == 0)
+    {
+         GetOrCreate(ref disposeTask).TrySetResult(true);
+    }
+}
+
+void DisposeReady(Task t)
+{
+    if (Interlocked.Decrement(ref disposeWipAll) == 0)
+    {
+         GetOrCreate(ref disposeTask).TrySetResult(true);
+    }
+}
+```
+
+If there is a main source (such as with `FlatMap`), the `disposeWipAll` should start out with 1. As sources get added and removed, the `disposeWipAll` keeps track of the current count. If the main finishes, one should call `MainDone` to have that initial 1 removed and possibly signal to the `disposeTask`. Either `MainDone` gets called before all sources complete disposing, or the other way around. In all cases, once every source has declared completion, `disposeTask` will be marked completed as well.
+
+### Error aggregation
+
+The API specification of `DisposeAsync` implies its task can fail. In the solo case, we relayed this `Exception` to the `disposeTask`. However, if there are multiple sources involved, each of them may fail with `DisposeAsync` and it would be rude to lose those `Exception`s. Therefore, we need to aggregate such exceptions before `disposeTask` is notified at the end in a thread safe way nonetheless.
+
+There are many ways to do this, i.e., queueing up exceptions or using atomics. We'll see the latter approach as the pattern itself is more interesting.
+
+First of all, let's define a method that atomically aggregates `Exception`s into `AggregateException`s if there are more of them already:
+
+```cs
+void AddException(ref Exception field, Exception ex)
+{
+    var next = default(Exception);
+    for (;;)
+    {
+        var current = Volatile.Read(ref field);
+        if (current == null)
+        {
+            next = ex;
+        }
+        else
+        if (current is AggregateException g)
+        {
+            var list = new List<Exception>(g.InnerExceptins);
+            list.Add(ex);
+            next = new AggregateException(list);
+        }
+        else
+        {
+            next = new AggregateException(current, ex);
+        }
+        if (Interlocked.CompareExchange(ref field, next, current) == current)
+        {
+            break;
+        }
+    }
+}
+```
+
+There are 3 cases to handle:
+
+1. There was no previous `Exception` in `field`, thus there is no need for an `AggregateException` yet.
+2. There was a previous non-`AggregateException`, therefore, make a new `AggregateException` with the current and the new one.
+3. There was a previous `AggregateException`; get its inner exceptions into a list, add the new one and create a fresh `AggregateException` (as they are immutable).
+
+Now we can aggregate and later signal the exception if any:
+
+```cs
+Exception errors;
+
+void MainDone()
+{
+    if (Interlocked.Decrement(ref disposeWipAll) == 0)
+    {
+        AllDisposeReady();
+    }
+}
+
+void DisposeReady(Task t)
+{
+    if (t.IsFaulted)
+    {
+        AddException(ref errors, t.Exception);
+    }
+    if (Interlocked.Decrement(ref disposeWipAll) == 0)
+    {
+         AllDisposeReady();
+    }
+}
+
+void AllDisposeReady()
+{
+    if (errors != null) 
+    {
+        GetOrCreate(ref disposeTask).TrySetException(errors);
+    }
+    else
+    {
+        GetOrCreate(ref disposeTask).TrySetResult(true);
+    }
+}
+```
+
+## Prefetching async sequences
