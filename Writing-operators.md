@@ -952,3 +952,134 @@ public async ValueTask<bool> MoveNextAsync()
     return false;
 }
 ```
+
+## Stopping a sequence by time
+
+So far, the intermediate operators had to deal with one `IAsyncEnumerable` source and no other external factors. The more interesting operators though involve more than one such source and/or time.
+
+For example, we may want to take items for a specified duration from an async source. This is often called `Take` in libraries with time as its argument. The `Task.Delay` is a natural way for doing timed operations, however, we run into a problem: we can only await one thing in an async method:
+
+```cs
+public async ValueTask MoveNextAsync()
+{
+    either 
+    {
+        await source.MoveNextAsync();
+        return true; // ???
+    }
+    or
+    {
+        await Task.Delay(time);
+        return false; // ???
+    }
+}
+```
+
+If we await the source first, the sequence could be live for too long. If we wait for the delay, we can't keep requesting items from the source.
+
+This is a situation where we have to use `ContinueWith` on both the `source.MoveNextAsync` and `Task.Delay` to let each run with its own place. Unfortunately, this brings us away from the nice compiler-generated state machines and guaranteed non-reentrance.
+
+One of the complication is that Task.Delay should end the sequence by making `MoveNextAsync` return false while `source.MoveNextAsync` may wish to signal a new item. Consequently, if Delay wins, the consumer may call `source.DisposeAsync` while `source.MoveNextAsync` is in progress, which is not allowed. Let's see how to resolve both problems.
+
+### Basic setup
+
+We'll need our friend the `valueReady` `TaskCompletionSource` to wait for the signal that may come from the delay or the next available item from the source:
+
+```cs
+sealed class Take : IAsyncEnumerator<T>
+{
+    readonly IAsyncEnumerator<T> source;
+
+    TaskCompletionSource<bool> valueReady;
+
+    public T Current { get; private set; }
+
+    public async ValueTask<bool> MoveNextAsync()
+    {
+         if (await CreateOrGet(ref valueReady).Task)
+         {
+              Current = source.Current;
+              return false;
+         }
+         return true;
+    }
+}
+```
+
+For one, we need the `source.MoveNextAsync` to be executed, but we can't await it in our `MoveNextAsync` as it would prevent the signal from Delay to also unblock `valueReady`. Therefore, we need a method to handle the completion of `source.MoveNextAsync` and make it run in the first place.
+
+```cs
+public IAsyncEnumerator<T> GetAsyncEnumerator() 
+{
+    var enumerator = new TakeEnumerator(source.GetAsyncEnumerator());
+    enumerator.source.MoveNextAsync()
+       .AsTask()
+       .ContinueWith(t => enumerator.SourceReady(t));
+    return enumerator; 
+}
+
+internal void SourceReady(Task<bool> t)
+{
+    if (t.IsFaulted)
+    {
+        GetOrCreate(ref ready).TrySetException(t.Exception);
+    }
+    else
+    {
+        GetOrCreate(ref ready).TrySetResult(t.Result);
+    }
+}
+```
+
+This will produce one item and then stop because we have to keep calling `source.MoveNextAsync`. Unfortunately, there is a small complication. `MoveNextAsync` may complete synchronously thus the continuation may run on the current thread. Calling `source.MoveNextAsync` again would enter into a recursion and eventually fill in the stack.
+
+To solve this problem, we have to introduce a so-called trampoline; a non-blocking construct that makes sure the recursion doesn't happen but the fact that `source.MoveNextAsync` has to be called again is remembered.
+
+```cs
+public IAsyncEnumerator<T> GetAsyncEnumerator() 
+{
+    var enumerator = new TakeEnumerator(source.GetAsyncEnumerator());
+    enumerator.GetNext();
+    return enumerator; 
+}
+
+internal sealed class TakeEnumerator : IAsyncEnumerator<T>
+{
+    // everything else
+
+    int wip;
+
+    public void GetNext() {
+        if (Interlocked.Increment(ref wip) == 1)
+        {
+            do
+            {
+                 source.MoveNextAsync()
+                    .AsTask()
+                    .ContinueWith(t => SourceReady(t));
+            }
+            where (Interlocked.Decrement(ref wip) != 0);
+        }
+    }
+}
+```
+
+Since the change in `wip` from zero to one is guaranteed to be atomic, there is only one thread at a time that can enter the trampoline, yet entry attempts are remembered in `wip > 1` values. The `do-while` loop then decrements until all such attempts are fulfilled. This has the added benefit of working for mixed synchronous and asynchronous `GetNext` invocations; we don't really know if the `ValueTask<bool>` of `MoveNextAsync` will complete synchronously or asynchronously as it can change from invocation to invocation. 
+
+Now that we can safely get the next value, we have to keep asking for the next value until `valueReady` ends up false.
+
+```cs
+public async ValueTask<bool> MoveNextAsync()
+{
+    if (await CreateOrGet(ref valueReady).Task)
+    {
+        valueReady = null;
+        Current = source.Current;
+        GetNext();
+        return false;
+    }
+    return true;
+}
+```
+
+Invoking `GetNext` will start fetching the next value from the source while the consumer is busy with the current one. Clearing `valueReady`, so far, is safe as the next ready signal can only come after `GetNext` and its `MoveNextAsync()` call completes.
