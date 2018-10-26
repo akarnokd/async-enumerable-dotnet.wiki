@@ -6,17 +6,20 @@ In this wiki, I'll explain how to write such easy and complicated operators.
 
 ## Table of contents
 
-- [`IAsyncEnumerable` primer](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#iasyncenumerable-primer)
-  - [`IAsyncDisposable`](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#iasyncdisposable)
-  - [`IAsyncEnumerator`](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#iasyncenumerator)
-  - [`IAsyncEnumerable`](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#iasyncenumerable)
-- [Writing async sources](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#writing-async-sources)
-  - [Synchronous generator](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#synchronous-generator)
-  - [Asynchronous generator](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#asynchronous-generator)
-- [Push-pull adaptation](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#push-pull-adaptation)
-  - [Async resumption](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#async-resumption)
-  - [Imperative async generator](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#imperative-async-generator)
-  - [Unbounded-in async source](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#unbounded-in-async-source)
+- [`IAsyncEnumerable` primer](#iasyncenumerable-primer)
+  - [`IAsyncDisposable`](#iasyncdisposable)
+  - [`IAsyncEnumerator`](#iasyncenumerator)
+  - [`IAsyncEnumerable`](#iasyncenumerable)
+- [Writing async sources](#writing-async-sources)
+  - [Synchronous generator](#synchronous-generator)
+  - [Asynchronous generator](#asynchronous-generator)
+- [Push-pull adaptation](#push-pull-adaptation)
+  - [Async resumption](#async-resumption)
+  - [Imperative async generator](#imperative-async-generator)
+  - [Unbounded-in async source](#unbounded-in-async-source)
+- [Writing intermediate operators](#writing-intermediate-operators)
+  - [Mapping async sequences](#mapping-async-sequences)
+  - [Filtering async sequences](#filtering-async-sequences)
 
 # `IAsyncEnumerable` primer
 
