@@ -7,6 +7,14 @@ In this wiki, I'll explain how to write such easy and complicated operators.
 ## Table of contents
 
 - [`IAsyncEnumerable` primer](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#iasyncenumerable-primer)
+  - [`IAsyncDisposable`](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#iasyncdisposable)
+  - [`IAsyncEnumerator`](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#iasyncenumerator)
+  - [`IAsyncEnumerable`](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#iasyncenumerable)
+- [Writing async sources](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#writing-async-sources)
+  - [Synchronous generator](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#synchronous-generator)
+  - [Asynchronous generator](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#asynchronous-generator)
+- [Push-pull adaptation](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#push-pull-adaptation)
+  - [Async resumption](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#async-resumption)
 
 # `IAsyncEnumerable` primer
 
@@ -184,7 +192,7 @@ Usually, when working with objects instead of ints, one would make sure their re
 
 Consuming the `Range` operator at the end is generally done this way:
 
-```
+```cs
 public async void Main(string[] args)
 {
     var enumerator = new Range(1, 6).GetAsyncEnumerator();
@@ -265,7 +273,193 @@ Practically, the "Ping-pong" case is equivalent to the "Prefetched" case where t
 
 Tooling-vise, the simplest to implement is the "Ping-pong" case, but first, we need that async/non-blocking continuation scheme.
 
-## async Resume
+## Async Resumption
+
+When a producer and consumer met exactly once, the solution would be quite straightforward:
+
+```cs
+readonly TaskCompletionSource<T> resume = new TaskCompletionSource<T>();
+
+public void SendValue(T value)
+{
+    resume.TrySetResult(value);
+}
+
+public async void ProcessValue() {
+    var value = await resume.Task;
+    // work with value
+}
+```
+
+Unfortunately, this doesn't work when the exchange must happen more than once. For one, completing a `TaskCompletionSource` makes if completed forever, thus when the next value is to be set, `TrySetResult` won't overwrite the old one. Worse, the consumer side awaiting the `TaskCompletionSource.Task` will immediately succeed and will keep getting that very first item over and over.
+
+Therefore, we have to create a fresh `TaskCompletionSource` once the previous was successfully awaited. However, there is a further complication: who should create that fresh instance, the consumer or the producer? Remember, they may run concurrently with each other so either one or the other may reach its respective line (`resume.TrySetResult` vs `await result.Task`) and they have to work with the same `TaskCompletionSource` instance.
+
+The solution has two parts: first make sure only one party can create a `TaskCompletionSource`, then make sure only one party can renew it.
+
+The first part can be done via atomics (so called Compare-and-Swap loop).
+
+```cs
+public static TaskCompletionSource<T> GetOrCreate<T>(ref TaskCompletionSource<T> field)
+{
+    for (;;) 
+    {
+        var current = Volatile.Read(ref field);
+        if (current != null)
+        {
+            return current;
+        }
+        var fresh = new TaskCompletionSource<T>();
+        if (Interlocked.CompareExchange(ref field, fresh, null) == null) {
+            return fresh;
+        }
+    }
+}
+```
+
+If both producer and consumer call `GetOrCreate` at the same time, this loop will make sure only one of them can create a new `TaskCompletionSource` and both receive the same instance.
+
+It is clear that once called, the method above will have a non-null `TaskCompletionSource` in the target `field`. However, once spent (`TrySetResult`), it has to be removed (`field` nulled out), but by who? In addition, what will prevent the producer from calling `TrySetResult` again too early? 
+
+The solution: have notifications sent into both direction and each party is responsible for clearing the other party's `TaskCompletionSource` (i.e., setting the field to null). Therefore, we need two `TaskCompletionSource` fields:
+
+```cs
+TaskCompletionSource<bool> consumed;
+
+TaskCompletionSource<bool> valueReady;
+
+T value;
+```
+
+*(Remark: generally, the state changes may be more involved than sending a single value of `T` via `TaskCompletionSource`, hence the use of the basic `<bool>` typed and a dedicated `value` field.)*
+
+Now the exchange can be organized as follows:
+
+```cs
+public async ValueTask Send(T value) 
+{
+    await GetOrCreate(ref consumed).Task;
+    consumed = null;
+
+    this.value = value;
+
+    GetOrCreate(ref valueReady).TrySetResult(true);
+}
+
+public async ValueTask<T> Receive() 
+{
+    GetOrCreate(ref consumed).TrySetResult(true);
+
+    await GetOrCreate(ref valueReady).Task;
+    valueReady = null;
+
+    return value;
+}
+```
+
+The first rendezvous point is on the `consumed` `TaskCompletionSource`. The sender will wait for this to become completed. Once awaited, which can only happen if the consumer called `TrySetResult`, it clears the `consumed` field, sets the value and signals the `valueReady` and returns. If the producer wanted to re-enter `Send`, it would start waiting on now the fresh `consumed` `TaskCompletionSource`. We won't get any accidental fall-throughs because it was the prior call that nulled out the field and not the consumer side.
+
+On the consumer side, the receiver signals the `consumed` `TaskCompletionSource`, unblocking a sender, then starts waiting for the `valueReady` signal (set by the sender). Once awaited, the consumer clears the `valueReady` field and returns the `value` field. If the consumer is to receive again, it won't accidentally fall-through because `valueReady` is cleared by the consumer in the previous call.
+
+One property of this setup is that the sender has to wait for the consumer the first time it wants to send an item. Sometimes this is not desirable, and the sender should be allowed to set the first item without going `await`. For such setup, we have to start out with an already completed `TaskCompletionSource` in `consumed` and have the `Receive` do the signalling to `consumed` be the last action:
+
+```cs
+TaskCompletionSource<bool> consumed;
+
+// in the constructor
+consumed = new TaskCompletionSource<bool>();
+consumed.TrySetResult(true);
+
+public async ValueTask Send(T value) 
+{
+    await GetOrCreate(ref consumed).Task;
+    consumed = null;
+
+    this.value = value;
+
+    GetOrCreate(ref valueReady).TrySetResult(true);
+}
+
+public async ValueTask<T> Receive() 
+{
+    await GetOrCreate(ref valueReady).Task;
+    valueReady = null;
+
+    var v = value;
+
+    GetOrCreate(ref consumed).TrySetResult(true);
+
+    return v;
+}
+```
+
+In this setup, both start out waitng for the respective resumption signal, but given that `consumed` starts out set, `Send` will be able to set the first value and unblock `Receive`. Then the notification exchange is the same "Ping-pong" between the two.
+
+## Imperative async generator
+
+Now that the first primitive is established, we can now implement our first non-trivial operator: an imperative asynchronous generator. In essence, it is a push-like operation where new items are sent to a consumer:
+
+```cs
+public async ValueTask Generate() 
+{
+    await Send(1);
+    await Send(3);
+    await Send(6);
+    // sequence ends when the task ends or crashes
+}
+```
+
+Now the core value return logic can be implemented with `MoveNextAsync`, but it loses the imperative look:
+
+```cs
+int state;
+
+public T Current { get; private set; }
+
+public async ValueTask<bool> MoveNextAsync()
+{
+    if (state == 0) {
+        state = 1;
+        Current = 1;
+        return true;
+    }
+    if (state == 1) {
+        state = 2;
+        Current = 3;
+        return true;
+    }        
+    if (state == 2) {
+        state = 3;
+        Current = 6;
+        return true;
+    }        
+    return false;
+}
+```
+
+Instead, we have two options: an abstract `IAsyncEnumerator` with the `Send` mechanism or creating a `IAsyncEnumerable` which can work with an async function.
+
+```cs
+public static IAsyncEnumerator<T> Generate<T>(Func<IAsyncEmitter<T>, Task> generator);
+
+Generate(async emitter => {
+   await emitter.Send(1);
+   await emitter.Send(3);
+   await emitter.Send(6);
+   // task ends
+});
+```
+
+Here in order to communicate with an actual consumer of the `IAsyncEnumerator`, we need a mediator interface:
+
+```cs
+public internface IAsyncEmitter<in T>
+{
+    ValueTask Send(T item);
+}
+```
+
+This ensures that the `generator` function will be invoked for each `GetAsyncEnumerator` and thus each of them will have their personal generator logic running. In this setup, the producer side is the `Send` method and the consumer side is the `MoveNextAsync` method.
 
 
 
