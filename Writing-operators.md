@@ -675,6 +675,82 @@ public ValueTask DisposeAsync()
 
 Now our generator is feature complete.
 
-## Bridge to IObservable
+## Unbounded-in async source
 
-So far, the implementations were relatively simple. Keep awaiting if necessary, save the value and return a true task.
+In certain situations, we can't make the value generator get suspended either because it doesn't support some form of async/await or non-blocking backpressue/resumption. Sometimes we don't really want to hold back the producer as we plan to hold onto all items anyway (caching and replaying), or we will sample/skip items based on external stimulus (debouncing, sampling).
+
+This situation is similar to the previous "Ping-pong" scenario, but the Send won't wait for the `consumed` to be set, yet the consumer should be notified when new value(s) have become available.
+
+Perhaps the easiest way to demonstrate such operators is an `IObservable` bridge to `IAsyncEnumerable`. As a reminder, `IObservable` is a form of push-based asynchrony where there is no non-blocking way of preventing the call to `IObserver.OnNext`. In case we don't want to lose items, we have to use a queue instead of the single `value` field so far.
+
+We can combine `IObserver` and `IAsyncEnumerator` into a single class for this to begin with:
+
+```cs
+sealed class ObserverEmitter : IAsyncEnumerator<T>, IObserver<T>, IDisposable
+{
+    // TODO implement
+}
+```
+
+The `IObserver` protocol requires the consumer calls `Dispose()` if the consumption has ended. Unfortunately, we don't know when `IObservable.Subscribe()` will return such `IDisposable` for us, therefore, we will need to do a so-called deferred cancellation mechanism as well.
+
+```cs
+readonly IObservable<T> source;
+
+public IAsyncEnumerator<T> GetAsyncEnumerator()
+{
+    var enumerator = new ObserverEmitter();
+    var disposable = source.Subscribe(enumerator);
+    enumerator.SetDisposable(disposable);
+    return enumerator;
+}
+
+sealed class ObserverEmitter : IAsyncEnumerator<T>, IObserver<T>, IDisposable
+{
+    IDisposable upstream;
+
+    public void Dispose() {
+        var old = Interlocked.Exchange(ref upstream, this);
+        if (old != this)
+        {
+            old?.Dispose();
+        }
+    }
+
+    public void SetDisposable(IDisposable d)
+    {
+        if (Interlocked.CompareExchange(ref upstream, d, null) != null)
+        {
+            d.Dispose();
+        }
+    }
+    // TODO implement rest
+}
+```
+
+In sort, we atomically try to set a disposable and atomically swap in `this` as the non-null disposed indicator.
+
+Now the `IObserver` will receive signals without slowing down so we have to keep collecting those items and the terminal events. Since there can be only one exception or one normal completion, we don't have to make an union of value-exception-complete to queue up the signals; any exception or completion signal can have its `Exception error` and `bool done` fields:
+
+```cs
+sealed class ObserverEmitter : IAsyncEnumerator<T>, IObserver<T>, IDisposable
+{
+    // deferred cancellation ...
+
+    // queue up signals
+
+    readonly ConcurrentQueue<T> queue;
+    Exception error;
+    volatile bool done;
+
+}
+```
+
+Note that we plan to read `done` in `MoveNextAsync` in an ordered fashion for the following invariants to hold:
+
+1. if `done == true` and `queue.IsEmpty == true`, the sequence is finished
+2. if `done == true`, it is safe to read `error`.
+
+The ordering is important here because if we check queue first, then done, there is a small window where in between the two, more items could arrive and done set to true. The consumer side then would conclude the sequence has finished yet the queue still holds those last items.
+
+We will need a way to notify the consumer side in `MoveNextAsync`, but unfortunately, the previous `consumed` - `valueReady` pair no longer works because there is no way to await the `consumed` signal without blocking the `IObserver` methods (they are not defined as `async` after all).
