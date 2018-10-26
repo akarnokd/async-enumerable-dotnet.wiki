@@ -203,4 +203,72 @@ public async void Main(string[] args)
 }
 ```
 
-*(Remark: there are plans to support a less verbose `foreach async` and `using async` expressions where one can focus on the loop body and the rest is generated automatically.
+*(Remark: there are plans to support a less verbose `foreach async` and `using async` expressions where one can focus on the loop body and the rest is generated automatically.*
+
+## Asynchronous generator
+
+If we have to interface with some external source which supports async/await, we have often a quite easy job as we can write an `async` marked `MoveNextAsync` method and simply `await` values right there.
+
+For example, let's write a source that generates items after some time delay:
+
+```cs
+   internal sealed class Interval : IAsyncEnumerator<long>
+   {
+       readonly TimeSpan delay;
+
+       internal Interval(TimeSpan delay)
+       {
+           this.delay = delay;
+       }
+
+       long next;
+
+       public long Current { get; private set; }
+
+       public async ValueTask<bool> MoveNextAsync()
+       {
+           await Task.Delay(delay);
+           Current = next++;
+           return true;
+       }
+
+       public ValueTask DisposeAsync()
+       {
+           return new ValueTask();
+       }
+   }
+```
+
+*(Remark: from now on, the enclosing `IAsyncEnumerable` is omitted if it is trivial to write based on what parameters the enumerator uses.)*
+
+If one worked with `Task.Delay`, it becomes apparent that we didn't add a `CancellationToken` parameter. The reason for it is that it makes no sense in this style of async sequence design. One would think to add a `CancellationTokenSource` field and have it `Cancel`ed in `DisposeAsync`, but the specification forbids calling `DisposeAsync` while `MoveNextAsync` is in progress. The only way for an unaware consumer is to stop calling `MoveNextAsync` after the previous call completed.
+
+We'll see later on that this non-concurrent call requirement of `MoveNextAsync` and `DisposeAsync` makes things convoluted and may even elongate the lifecycle of async sequences in an undesirable manner.
+
+# Push-pull adaptation
+
+So far, the example sources were of the pull kind: the consumer indicated when it wanted the next item and the async source generated it right there, on demand. Basically, we had a request-1 backpressure situation.
+
+However, some sources (and intermediate operators) are required to run in a form of push: the value to be given to the consumer of the `IAsyncEnumerator` may happen before the consumer has called `MoveNextAsync`. Sometimes more than one value has to wait in this manner. 
+
+This is the traditional consumer-producer problem which is solved by using some blocking mechanisms: blocking queues or wait-notify pairs. Unfortunately, we are in the async/non-blocking word so these won't be good enough for us (and we don't have a runtime that magically saves and restores the call-stack upon blocking like Project Loom aims for).
+
+Therefore, we need to work with a non-blocking and async friendly continuation mechanisms by using atomics (`Interlocked`) and manual task completions (`TaskCompletionSource`). 
+
+Currently, there are 3 kinds of such rendezvous situations to consider:
+
+1. "Ping-pong": where the producer and the consumer would wait for the other to be ready.
+2. "Unbounded-in" producer: where the producer runs with its own pace and the consumer will get items at its own pace (may be designed as lossy).
+3. "Prefetched" producer: the producer is allowed to generate up to a certain number of items and then pauses until the consumer has taken some/all items, after which the producer is resumed.
+
+Practically, the "Ping-pong" case is equivalent to the "Prefetched" case where the number is 1. In backpressure terms, "Ping-pong" is `request(1)` and "Prefetched` is `request(N)` with `request(M)` after `M` items have been consumed.
+
+Tooling-vise, the simplest to implement is the "Ping-pong" case, but first, we need that async/non-blocking continuation scheme.
+
+## async Resume
+
+
+
+## Bridge to IObservable
+
+So far, the implementations were relatively simple. Keep awaiting if necessary, save the value and return a true task.
