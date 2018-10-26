@@ -453,7 +453,7 @@ Generate(async emitter => {
 Here in order to communicate with an actual consumer of the `IAsyncEnumerator`, we need a mediator interface:
 
 ```cs
-public internface IAsyncEmitter<in T>
+public interface IAsyncEmitter<in T>
 {
     ValueTask Send(T item);
 }
@@ -461,7 +461,112 @@ public internface IAsyncEmitter<in T>
 
 This ensures that the `generator` function will be invoked for each `GetAsyncEnumerator` and thus each of them will have their personal generator logic running. In this setup, the producer side is the `Send` method and the consumer side is the `MoveNextAsync` method.
 
+```cs
+sealed class GenerateEnumerator : IAsyncEnumerator<T>, IAsyncEmitter<T>
+{
+    TaskCompletionSource<bool> consumed;
+    TaskCompletionSource<bool> valueReady;
 
+    T value;
+
+    public T Current { get; private set; }
+
+    internal GenerateEnumerator() 
+    {
+        this.consumed = new TaskCompletionSource<bool>();
+        this.consumed.TrySetResult(true);
+    }
+
+    public async ValueTask<bool> MoveNextAsync() 
+    {
+        await GetOrCreate(ref valueReady).Task;
+        valueReady = null;
+
+        Current = value;
+        GetOrCreate(ref consumed).TrySetResult(true);
+        return true;
+    }
+
+    public async ValueTask Send(T item)
+    {
+        await GetOrCreate(ref consumed).Task;
+        consumed = null;
+
+        value = item;
+
+        GetOrCreate(ref valueReady).TrySetResult(true);
+    }
+
+    public ValueTask DisposeAsync() 
+    {
+        return new ValueTask();
+    }
+}
+```
+
+This time, the `GetAsyncEnumerator` has an extra job to perform by calling the generator function:
+
+```cs
+readonly Func<IAsyncEmitter<T>, Task> generator;
+
+// ...
+
+public IAsyncEnumerator<T> GetAsyncEnumerator()
+{
+    var enumerator = new GenerateEnumerator();
+    generator(enumerator);
+    return enumerator;
+}
+```
+
+When run, this async source works but then never completes, even though the user-provided task ended. We need to detect when the task ends and then signal the `MoveNextAsync` there won't be further items.
+
+Unfortunately, we can't use `await generator(enumerator)` to wait for the user-provided task to end because it would prevent us from returning the enumerator, thus the consumer would never get a hold of it, call `MoveNextAsync` and the whole setup livelocks. Besides, `GetAsyncEnumerator` is a non-async method thus `await` is not allowed.
+
+This is the point where we have to use the more involved task-continuation mechanisms of C#: `Task.ContinueWith()`. When the task ends, we continue with a lambda that notifies the `MoveNextAsync` about the end of items. Luckily, we can reuse `valueReady` by sending `true` for items (as done in `Send`) and send `false` when the sequence is stopped.
+
+For these, we have to modify both `GetAsyncEnumerator` and `MoveNextAsync` a bit:
+
+```cs
+public IAsyncEnumerator<T> GetAsyncEnumerator() 
+{
+    var enumerator = new GetAsyncEnumerator();
+    generator(enumerator)
+        .ContinueWith(async t => Stop(t));
+    return enumerator;
+}
+
+public async ValueTask<bool> MoveNextAsync()
+{
+    var hasValue = await GetOrCreate(ref valueReady).Task;
+    valueReady = null;
+
+    if (hasValue)
+    {
+        Current = value;
+        GetOrCreate(ref consumed).TrySetResult(true);
+        return true;
+    }
+    return false;
+}
+
+internal async void Stop(Task t)
+{
+    await GetOrCreate(ref consumed).Task;
+    consumed = null;
+
+    if (t.IsFaulted)
+    {
+        GetOrCreate(ref ready).TrySetException(t.Exception);
+    }
+    else
+    {
+        GetOrCreate(ref ready).TrySetResult(false);
+    }
+}
+```
+
+The code in `Stop` will signal via `consumed`: `false` for normal completion and `TrySetException` when the user-provided task crashed. We still have to wait for `consumed` so that the last sent value is properly consumed before signaling the terminal state. 
 
 ## Bridge to IObservable
 
