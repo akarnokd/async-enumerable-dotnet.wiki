@@ -76,3 +76,131 @@ There is an additional problem with such injections. One can't inject different 
 
 The solution is most likely to defer the creation of the entire `IAsyncEnumerable` itself so cancellation can be dedicated at the point when an async enumerator is requested by some consumer.
 
+# Writing async sources
+
+Async sources are `IAsyncEnumerable` which are some kind of generators or bridges to non-async sequences. Perhaps the simples generator is the `Range` operator that generates numbers on demand.
+
+## Synchronous generator
+
+At this moment, there is no compiler support for writing an `IAsyncEnumerable` in the style of a `IEnumerator`: there is no `yield return` or `yield break` support, therefore, we'll have to write a bit of a boilerplate:
+
+```cs
+public sealed class Range : IAsyncEnumerable<int>
+{
+    readonly int start;
+    readonly int end;
+
+    public Range(int start, int end)
+    {
+        this.start = start;
+        this.end = end;
+    }
+
+    public IAsyncEnumerator<int> GetAsyncEnumerator()
+    {
+        // TODO implement
+    }
+}
+```
+
+The outer `IAsyncEnumerator` usually hosts the readonly parameters of the sequence which then usually has to be passed to the async enumerator created:
+
+```cs
+    public IAsyncEnumerator<int> GetAsyncEnumerator()
+    {
+        return new RangeEnumerator(start, end);
+    }
+
+    internal sealed class RangeEnumerator : IAsyncEnumerator<int>
+    {
+        readonly int end;
+
+        int index;
+
+        internal RangeEnumerator(int start, int end) 
+        {
+             this.end = end;
+             this.index = start;
+        }  
+
+        // TODO implement methods and properties
+    }
+}
+```
+
+So far, nothing complicated. We need a mutable `index` field to track where the range is currently at when the consumer requests the next value.
+
+The first thing to implement is the `Current` property:
+
+```cs
+        public int Current { get; private set; }
+```
+
+Here, we run into a very common theme with async sequence state, hence the writable property: we have to store the value to be read by the consumer somewhere while the state could be prepared for retrieving the next value upon a call to `MoveNextAsync`. In respect of our range operator, this should become apparent from the `MoveNextAsync` implementation:
+
+```cs
+        public ValueTask<bool> MoveNextAsync()
+        {
+             if (index == end) 
+             {
+                 return new ValueTask(false);
+             }
+             Current = index++;
+             return new ValueTask(true);
+        }
+```
+
+When we determine we haven't reached the end yet, we take the current index and save it into `Current`, then move it forward by one so that the next invocation of `MoveNextAsync` can test it against the end as well. If we simply returned `index` as the `Current`'s getter, we'd have the wrong number available!
+
+*(Remark: in this particular case, one could simply have `index = start - 1` and then have `index++` at the beginning of `MoveNextAsync`, but watch out for the integer underflow. Generally, we will likely not work with numbers or objects where the previous value is so easily made available.)*
+
+Interestingly, we don't need the `async` keyword on the method because we don't do anything that goes asynchronous: we decide what the next result would be and return a `ValueTask` structure avoiding allocation. We could have written the method as follows:
+
+```cs
+        public async ValueTask<bool> MoveNextAsync()
+        {
+             if (index == end) 
+             {
+                 return false;
+             }
+             Current = index++;
+             return true;
+        }
+```
+
+so that the resulting boolean value is automatically turned into the right task structure/object. Unfortunately, marking a method `async` and not doing any `await` nets an annoying warning currently. Using the explicit return of `ValueTask`s keeps the code warning free (without disabling the warning of course).
+
+Finally, we have to implement the `DisposeAsync` method, although we don't have any resources or things to do upon disposal:
+
+```cs
+        public ValueTask DisposeAsync()
+        {
+            Current = default;
+            return new ValueTask();
+        }
+```
+
+Usually, when working with objects instead of ints, one would make sure their references are not kept beyond the lifecycle of the async sequence. This means, for example, clearing the last `Current` value and/or links in other class fields.
+
+Consuming the `Range` operator at the end is generally done this way:
+
+```
+public async void Main(string[] args)
+{
+    var enumerator = new Range(1, 6).GetAsyncEnumerator();
+    try 
+    {
+         while (await enumerator.MoveNextAsync())
+         {
+             Console.WriteLine(enumerator.Current);
+         }
+         Console.WriteLine("Done!");
+    }
+    finally
+    {
+        await enumerator.DisposeAsync();
+    }
+}
+```
+
+*(Remark: there are plans to support a less verbose `foreach async` and `using async` expressions where one can focus on the loop body and the rest is generated automatically.
