@@ -49,7 +49,7 @@ public interface IAsyncDisposable
 }
 ```
 
-The design uses `ValueTask` instead of `Task` as it can reduces the allocations in asynchronous completion cases. (As pointed out by a commenter in [#7](https://github.com/akarnokd/async-enumerable-dotnet/issues/7))
+The design uses `ValueTask` instead of `Task` as it can reduce the allocations in asynchronous completion cases. (As pointed out by a commenter in [#7](https://github.com/akarnokd/async-enumerable-dotnet/issues/7))
 
 ### `IAsyncEnumerator`
 
