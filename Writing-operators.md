@@ -21,6 +21,8 @@ In this wiki, I'll explain how to write such easy and complicated operators.
   - [Mapping async sequences](#mapping-async-sequences)
   - [Filtering async sequences](#filtering-async-sequences)
   - [Stopping a sequence in time](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#stopping-a-sequence-in-time)
+  - [Disposing multiple sources](disposing-multiple-sources)
+  - [Prefetching an async sequence](#prefetching-an-async-sequence)
 
 # `IAsyncEnumerable` primer
 
@@ -1432,4 +1434,140 @@ void AllDisposeReady()
 }
 ```
 
-## Prefetching async sequences
+## Prefetching an async sequence
+
+Now that we can safely get the next source item outside of an async/await structure and also we can queue up items to be consumed by `MoveNextAsync`, let's see if we can combine the two and prefetch items from an async sequence.
+
+Why would we do that? `MoveNextAsync` provides a natural backpressure. Yes, for one item at a time and in a "Ping-pong" manner. Further items wouldn't be generated until the consumer calls `MoveNextAsync` which generation itself could take some time. This may introduce unwanted latency we could avoid by letting the producer run as fast as possible for a limited number of items, and let the consumer catch up by itself.
+
+This is the default premise in Reactive Streams and non-blocking backpressure. There is a request channel and consumers frequently signal `request(N)` to get more items generated. There is no such channel in async sequences but we can emulate the effect by doing some request accounting similar to how RxJava does it, albeit turned a bit inside out.
+
+First we need the usual queue, done and error fields to hold onto the source `IAsyncEnumerator`'s outcome and signal:
+
+```cs
+sealed class Prefetch : IAsyncEnumerator<T>
+{
+    readonly ConcurrentQueue<T> queue;
+    volatile bool done;
+    Exception error;
+
+    TaskCompletionSource<bool> valueReady;
+}
+```
+
+Then, we need the trampolined, dispose-excluded interaction with the source `IAsyncEnumerator`:
+
+```cs
+readonly IAsyncEnumerator<T> source;
+
+int wip;
+
+int disposeWip;
+
+TaskCompletionSource<bool> taskDispose;
+```
+
+And finally, the accounting for how many items to get from the source async sequence via repeated calls to
+`MoveNextAsync()`:
+
+```cs
+readonly int limit;
+
+int consumed;
+
+int outstanding;
+
+internal PrefetchEnumerator(IAsyncEnumerator<T> source, int prefetch)
+{
+    this.source = source;
+    this.outstanding = prefetch;
+    this.limit = prefetch - (prefetch >> 2); // = prefetch * 0.75
+}
+```
+
+The initial outstanding request amount is the prefetch amount so that the operator can start immediately pulling source items. The `limit` is used for deciding when to and how many more items to request, keeping the source busy while the consumer still works with the previously requested items while also making sure there are no more than `prefetch` number of items in a queue. This prevents unbounded memory usage by the queue.
+
+```cs
+public IAsyncEnumerator<T> GetAsyncEnumerator()
+{
+    var enumerator = new PrefetchEnumerator(source.GetAsyncEnumerator(), prefetch);
+    enumerator.GetNext();
+    return enumerator;
+}
+
+// ...
+
+void SourceReady(Task<bool> t)
+{
+     if (Interlocked.Decrement(ref disposeWip) != 0)
+     {
+         source.DisposeAsync()
+            .AsTask()
+            .ContinueWith(t => DisposeReady(t));
+     }
+     else if (t.IsFaulted)
+     {
+         error = t.Exception;
+         done = true;
+         GetOrCreate(ref valueReady).TrySetResult(true);
+     }
+     else if (t.Result)
+     {
+         queue.Enqueue(source.Current);
+         GetOrCreate(ref valueReady).TrySetResult(true);
+     
+         if (Interlocked.Decrement(ref outstanding) != 0)
+         {
+             GetNext();
+         }
+     }
+     else
+     {
+         done = true;
+         GetOrCreate(ref valueReady).TrySetResult(true);
+     }
+}
+```
+
+Other than signaling for the next item, error or completion, we decrement the outstanding request amount and stop requesting if it reaches zero. This means the consumer is not consuming all the `prefetch` items readily available for some reason.
+
+Finally, let's see the way `MoveNextAsync` is implemented:
+
+```cs
+public async ValueTask<bool> MoveNextAsync()
+{
+    for (;;)
+    {
+        var isDone = done;
+        var hasValue = queue.TryDequeue(our var value));
+
+        if (isDone && !hasValue)
+        {
+            if (error != null) throw error;
+            return false;
+        }
+        else if (hasValue)
+        {
+            Current = value;
+            int c = consumed + 1;
+            if (c == limit)
+            {
+                consumed = 0;
+                if (Interlocked.Add(ref outstanding, c) == c)
+                {
+                     GetNext();
+                }
+            }
+            else
+            {
+                consumed = c;
+            }
+            return true;
+        }
+        await GetOrCreate(ref valueReady).Task;
+        Interlocked.Exchange(ref valueReady, null);
+    }
+}
+```
+
+Here we account the number of consumed items and once the low-water mark, specified by `limit`, we request by adding the limit to the outstanding requests. This will hopefully keep the `SourceReady` calling `GetNext`. If the `outstanding` count has been completely fulfilled (due to slow consumer calling this `MoveNextAsync` too infrequently), the change from zero to limit should restart the polling again by triggering `GetNext` from within `MoveNextAsync`.
