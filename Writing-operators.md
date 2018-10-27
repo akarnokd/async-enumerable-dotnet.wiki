@@ -23,6 +23,8 @@ In this wiki, I'll explain how to write such easy and complicated operators.
   - [Stopping a sequence in time](https://github.com/akarnokd/async-enumerable-dotnet/wiki/Writing-operators#stopping-a-sequence-in-time)
   - [Disposing multiple sources](disposing-multiple-sources)
   - [Prefetching an async sequence](#prefetching-an-async-sequence)
+  - [Reactive Streams interop](#reactive-streams-interop)
+- [Conclusion](#conclusion)
 
 # `IAsyncEnumerable` primer
 
@@ -1661,3 +1663,12 @@ It's less complicated but looks quite similar to the prefetch case.
 
 # Conclusion
 
+On one hand, writing certain operators requires less boilerplate than, for example, Rx.NET or RxJava. On the other hand, the coordination, resumption, mutually excluding `MoveNextAsync` with `DisposeAsync` can get quite complicated. Needless to say, it is possible to create most Rx operators with `IAsyncEnumerable`s.
+
+There are a few unknowns at the moment:
+
+1. An operator like `Never` may be not possible. Since it never completes its `MoveNextAsync`, one can't call `DisposeAsync` ever and thus no way to stop such sequence.
+2. The `Task`/`ValueTask` have the `ConfigureAwait` method that lets one define if the continuation should capture the current concurrency context or not. I.e., if `await` would resume on the same thread that started waiting. It is unclear when these `ConfigureAwait(false)`s should be applied or if it should actually be the default.
+3. Turning `ValueTask`s into `Task`s by `AsTask` may incur additional overhead when working with `ContinueWith` follow-ups. Since `Task` and `ValueTask` are not compatible as method parameters, one would need to write, for example, `SourceReady(Task<bool> t)` and `SourceReady(ValueTast<bool> t)` handlers twice.
+4. Overall performance may be nearly not as good compared to the Reactive Streams after all. Each signal type almost certainly incurs two atomic operations when working with multiple sources and/or time.
+5. Will the specification remain as is? Certainly the `DisposeAsync` not being a cancel-anytime is an issue sometimes but I don't have an idea what else should be if we still want to await it.
