@@ -1571,3 +1571,93 @@ public async ValueTask<bool> MoveNextAsync()
 ```
 
 Here we account the number of consumed items and once the low-water mark, specified by `limit`, we request by adding the limit to the outstanding requests. This will hopefully keep the `SourceReady` calling `GetNext`. If the `outstanding` count has been completely fulfilled (due to slow consumer calling this `MoveNextAsync` too infrequently), the change from zero to limit should restart the polling again by triggering `GetNext` from within `MoveNextAsync`.
+
+### Reactive Streams Interop
+
+When interfacing with a [Reactive Streams](https://github.com/reactive-streams/reactive-streams-dotnet#reactive-streams-net) producer, the `outstanding` accounting is not necessary as it is done by the `Publisher` when `Subscription.request(prefetch)` and `Subscription.request(limit)` is performed:
+
+```cs
+public IAsyncEnumerator<T> GetAsyncEnumerator()
+{
+    var enumerator = new SubscriberEnumerator();
+    source.Subscribe(enumerator);
+    return enumerator;
+}
+
+internal sealed class SubscriberEnumerator : IAsyncEnumerator<T>, ISubscriber<T>
+
+    Subscription upstream;
+
+    // ...
+
+    public void OnSubscribe(Subscription s)
+    {
+        upstream = s;
+        s.Request(prefetch);
+    }
+
+    public void OnNext(T item)
+    {
+        queue.Enqueue(item);
+        GetOrCreate(ref valueReady).TrySetResult(true);
+    }
+
+    public void OnError(Exception ex)
+    {
+        upstream = null;
+        error = ex;
+        done = true
+        GetOrCreate(ref valueReady).TrySetResult(true);
+    }
+
+    public void OnComplete()
+    {
+        upstream = null;
+        done = true
+        GetOrCreate(ref valueReady).TrySetResult(true);
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        upstream?.Cancel();
+        return new ValueTask();
+    }
+
+    public async ValueTask<bool> MoveNextAsync()
+    {
+        for (;;)
+        {
+            var isDone = done;
+            var hasValue = queue.TryDequeue(our var value));
+
+            if (isDone && !hasValue)
+            {
+                if (error != null) throw error;
+                return false;
+            }
+            else if (hasValue)
+            {
+                Current = value;
+                int c = consumed + 1;
+                if (c == limit)
+                {
+                    consumed = 0;
+                    upstream.Request(c);
+                }
+                else
+                {
+                    consumed = c;
+                }
+                return true;
+            }
+            await GetOrCreate(ref valueReady).Task;
+            Interlocked.Exchange(ref valueReady, null);
+        }
+    }
+}
+```
+
+It's less complicated but looks quite similar to the prefetch case.
+
+# Conclusion
+
