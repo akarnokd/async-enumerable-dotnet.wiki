@@ -49,7 +49,7 @@ public interface IAsyncDisposable
 }
 ```
 
-Note that the design uses `ValueTask` instead of `Task` as there is likely enough cases where the method can run synchronously and thus the execution could avoid creating task objects and continuation handlers altogether.
+The design uses `ValueTask` instead of `Task` as it can reduces the allocations in asynchronous completion cases. (As pointed out by commenter in [#7](https://github.com/akarnokd/async-enumerable-dotnet/issues/7))
 
 ### `IAsyncEnumerator`
 
